@@ -1,0 +1,18 @@
+{
+  // Default state for all rules
+  "default": true,
+
+  // MD013 - Line length (disable for flexibility)
+  "MD013": false,
+
+  // MD033 - Inline HTML (allow for tables and special formatting)
+  "MD033": false,
+
+  // MD041 - First line should be a top-level heading
+  "MD041": true,
+
+  // MD024 - Multiple headings with same content (allow for different sections)
+  "MD024": {
+    "siblings_only": true
+  }
+}
