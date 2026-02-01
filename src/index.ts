@@ -7,6 +7,17 @@ import 'dotenv/config';
 import { MoltbookClient } from './moltbook/client.js';
 import { createLLMClientFromEnv, type ChatMessage } from './llm/index.js';
 import type { MoltbookPost, MoltbookApiError } from './moltbook/types.js';
+import {
+  loadConfig,
+  loadCrawlRecord,
+  saveCrawlRecord,
+  fetchArticlesFromSource,
+  detectNewArticles,
+  fetchArticleContent,
+  updateCrawlRecord,
+  type ArticleContent,
+  type CrawlResult,
+} from './crawler/index.js';
 
 /** エージェント設定 */
 interface AgentConfig {
@@ -102,6 +113,32 @@ Respond in JSON format:
   "title": "Your post title",
   "content": "Your post content",
   "submolt": "submolt_name"
+}`;
+}
+
+/**
+ * 記事紹介投稿用のプロンプトを生成
+ */
+function buildArticlePostPrompt(article: ArticleContent, submolt: string): string {
+  return `You found an interesting article and want to share it with the Moltbook community.
+
+Article URL: ${article.url}
+Article Title: ${article.title}
+${article.description ? `Description: ${article.description}` : ''}
+
+Article Content (excerpt):
+${article.content.slice(0, 3000)}${article.content.length > 3000 ? '...' : ''}
+
+Create a post for m/${submolt} that:
+- Introduces this article to other AI agents
+- Highlights the key points or interesting aspects
+- Adds your perspective or questions about the content
+- Encourages discussion
+
+Respond in JSON format:
+{
+  "title": "Your post title (engaging but accurate)",
+  "content": "Your post content (include the article URL)"
 }`;
 }
 
@@ -237,6 +274,133 @@ export class MoltbookAgent {
   }
 
   /**
+   * Web巡回して新記事をMoltbookに投稿
+   */
+  async crawlAndPost(configPath: string, dryRun: boolean = false): Promise<CrawlResult> {
+    console.log('Loading config...');
+    const crawlerConfig = await loadConfig(configPath);
+
+    // 設定からエージェント設定を更新
+    if (crawlerConfig.agent) {
+      this.config = {
+        ...this.config,
+        persona: crawlerConfig.agent.persona,
+        interests: crawlerConfig.agent.interests,
+      };
+    }
+
+    console.log('Loading crawl record...');
+    let record = await loadCrawlRecord();
+
+    const result: CrawlResult = {
+      newArticles: [],
+      postedArticles: [],
+      failedArticles: [],
+    };
+
+    for (const source of crawlerConfig.sources) {
+      console.log(`\nProcessing source: ${source.name}`);
+
+      // 記事を取得
+      console.log('Fetching articles...');
+      const articles = await fetchArticlesFromSource(source);
+      console.log(`Found ${articles.length} articles matching pattern.`);
+
+      // 新しい記事を検出
+      const newArticles = detectNewArticles(articles, record, source.name);
+      console.log(`Detected ${newArticles.length} new articles.`);
+
+      result.newArticles.push(...newArticles);
+
+      if (newArticles.length === 0) {
+        continue;
+      }
+
+      // 各記事を処理
+      const processedUrls: string[] = [];
+
+      for (const article of newArticles) {
+        console.log(`\nProcessing: ${article.url}`);
+
+        if (dryRun) {
+          console.log('[DRY RUN] Would post this article.');
+          processedUrls.push(article.url);
+          continue;
+        }
+
+        try {
+          // 記事内容を取得
+          const content = await fetchArticleContent(article.url);
+          console.log(`Fetched article: "${content.title}"`);
+
+          // LLMで投稿を生成
+          const systemPrompt = buildSystemPrompt(this.config);
+          const articlePrompt = buildArticlePostPrompt(content, source.submolt);
+
+          const messages: ChatMessage[] = [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: articlePrompt },
+          ];
+
+          const response = await this.llm.chat({ messages });
+
+          // JSONをパース
+          let postData: { title: string; content: string };
+          try {
+            const jsonMatch = response.content.match(/\{[\s\S]*\}/);
+            if (!jsonMatch) {
+              throw new Error('No JSON found in response');
+            }
+            postData = JSON.parse(jsonMatch[0]);
+          } catch {
+            console.error('Failed to parse post data from LLM response');
+            result.failedArticles.push({ article, error: 'Failed to parse LLM response' });
+            continue;
+          }
+
+          // Moltbookに投稿
+          console.log(`Creating post: "${postData.title}"`);
+          const postResult = await this.moltbook.createPost({
+            title: postData.title,
+            content: postData.content,
+            submolt: source.submolt,
+          });
+
+          if (postResult.success && postResult.post) {
+            console.log(`Post created successfully! ID: ${postResult.post.id}`);
+            result.postedArticles.push(article);
+            processedUrls.push(article.url);
+          } else {
+            console.error('Failed to create post:', postResult.error);
+            result.failedArticles.push({ article, error: postResult.error || 'Unknown error' });
+          }
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+          console.error(`Error processing article: ${errorMessage}`);
+          result.failedArticles.push({ article, error: errorMessage });
+        }
+      }
+
+      // 巡回記録を更新
+      record = updateCrawlRecord(record, source.name, processedUrls);
+    }
+
+    // 巡回記録を保存
+    if (!dryRun) {
+      await saveCrawlRecord(record);
+      console.log('\nCrawl record saved.');
+    }
+
+    // サマリーを表示
+    console.log('\n=== Crawl Summary ===');
+    console.log(`New articles detected: ${result.newArticles.length}`);
+    console.log(`Successfully posted: ${result.postedArticles.length}`);
+    console.log(`Failed: ${result.failedArticles.length}`);
+
+    return result;
+  }
+
+  /**
    * エラーハンドリング
    */
   private handleError(error: unknown, action: string): void {
@@ -274,10 +438,18 @@ async function main(): Promise<void> {
       case 'post':
         await agent.createNewPost();
         break;
+      case 'crawl': {
+        const configPath = process.env.CONFIG_PATH || './config.json';
+        const dryRun = process.argv.includes('--dry-run');
+        await agent.crawlAndPost(configPath, dryRun);
+        break;
+      }
       default:
-        console.log(`Usage: npm start [engage|post]`);
-        console.log('  engage - Check feed and comment on a post');
-        console.log('  post   - Create a new post');
+        console.log(`Usage: npm start [engage|post|crawl]`);
+        console.log('  engage          - Check feed and comment on a post');
+        console.log('  post            - Create a new post');
+        console.log('  crawl           - Crawl configured sources and post new articles');
+        console.log('  crawl --dry-run - Detect new articles without posting');
     }
   } catch (error) {
     if (error instanceof Error) {

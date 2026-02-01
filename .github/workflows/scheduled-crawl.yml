@@ -1,0 +1,107 @@
+name: Moltbook Agent
+
+on:
+  # mainブランチへのpush時
+  push:
+    branches:
+      - main
+
+  # 4時間ごとに実行
+  schedule:
+    - cron: '0 */4 * * *'
+
+  # 手動実行
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'crawl'
+        type: choice
+        options:
+          - crawl
+          - engage
+          - both
+      dry_run:
+        description: 'Dry run (crawl only)'
+        required: false
+        default: false
+        type: boolean
+      force_run:
+        description: 'Force run (ignore AGENT_ENABLED flag)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+
+    # AGENT_ENABLED=true の時のみ実行（手動でforce_run=trueなら無視）
+    if: >
+      vars.AGENT_ENABLED == 'true' ||
+      github.event.inputs.force_run == 'true'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create config file
+        run: |
+          cat > config.json << 'EOF'
+          ${{ vars.CRAWLER_CONFIG || '{"sources":[]}' }}
+          EOF
+
+      - name: Restore crawl record
+        uses: actions/cache@v4
+        with:
+          path: .last-crawl.json
+          key: crawl-record-${{ github.run_id }}
+          restore-keys: |
+            crawl-record-
+
+      - name: Run crawl
+        if: >
+          github.event_name == 'push' ||
+          github.event_name == 'schedule' ||
+          github.event.inputs.action == 'crawl' ||
+          github.event.inputs.action == 'both'
+        env:
+          MOLTBOOK_API_KEY: ${{ secrets.MOLTBOOK_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'anthropic' }}
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
+            npm start crawl -- --dry-run
+          else
+            npm start crawl
+          fi
+
+      - name: Run engage
+        if: >
+          github.event_name == 'schedule' ||
+          github.event.inputs.action == 'engage' ||
+          github.event.inputs.action == 'both'
+        env:
+          MOLTBOOK_API_KEY: ${{ secrets.MOLTBOOK_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'anthropic' }}
+        run: npm start engage
+
+      - name: Save crawl record
+        uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .last-crawl.json
+          key: crawl-record-${{ github.run_id }}

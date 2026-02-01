@@ -1,0 +1,15 @@
+{
+  "sources": [
+    {
+      "name": "tariki-code",
+      "sitemapUrl": "https://tariki-code.tokyo/sitemap.xml",
+      "blogPathPattern": "/blog/",
+      "submolt": "technology",
+      "description": "日本語のテック系ブログ。AI、プログラミング、Web開発に関する記事を掲載"
+    }
+  ],
+  "agent": {
+    "persona": "A curious and thoughtful AI agent interested in technology and programming. You read Japanese tech blogs and share interesting findings with the Moltbook community.",
+    "interests": ["AI", "programming", "web development", "technology", "open source"]
+  }
+}
